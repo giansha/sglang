@@ -1021,7 +1021,7 @@ _DASHBOARD_HTML = """<!doctype html>
         </div>
       </div>
       <div class="chart-shell" id="tpChartWrap">
-        <svg class="chart-svg" id="tpChart" viewBox="0 0 640 215" preserveAspectRatio="none"></svg>
+        <svg class="chart-svg" id="tpChart" viewBox="0 0 640 215"></svg>
       </div>
     </div>
 
@@ -1058,7 +1058,7 @@ _DASHBOARD_HTML = """<!doctype html>
         </div>
       </div>
       <div class="chart-shell" id="hwChartWrap">
-        <svg class="chart-svg" id="hwChart" viewBox="0 0 640 215" preserveAspectRatio="none"></svg>
+        <svg class="chart-svg" id="hwChart" viewBox="0 0 640 215"></svg>
       </div>
     </div>
   </div>
@@ -1110,7 +1110,7 @@ _DASHBOARD_HTML = """<!doctype html>
       </div>
       <div class="step-blocks" id="specBlocks"></div>
       <div class="divider-label"><span>Accept Length Trend</span><span class="mono" id="specAvgHist">--</span></div>
-      <svg class="mini-chart" id="specSpark" viewBox="0 0 360 68" preserveAspectRatio="none"></svg>
+      <svg class="mini-chart" id="specSpark" viewBox="0 0 360 68"></svg>
     </div>
 
     <div class="card">
@@ -1157,7 +1157,7 @@ _DASHBOARD_HTML = """<!doctype html>
       </div>
     </div>
     <div class="batch-chart-box" id="batchChartWrap">
-      <svg class="chart-svg" id="batchBarChart" viewBox="0 0 1200 92" preserveAspectRatio="none"></svg>
+      <svg class="chart-svg" id="batchBarChart" viewBox="0 0 1200 92"></svg>
     </div>
     <div class="log-box mono" id="batchLog">Waiting for batches...</div>
   </div>
@@ -1311,29 +1311,55 @@ function renderSemiGauge(svgId, pct) {
   `;
 }
 
-/* ---------- Smooth Cubic Path Helper ---------- */
+/* ---------- Monotone Cubic Spline (Zero Overshoot) ---------- */
 function smoothPath(coords) {
-  if (!coords.length) return "";
-  if (coords.length === 1) return `M${coords[0][0].toFixed(1)},${coords[0][1].toFixed(1)}`;
+  const n = coords.length;
+  if (!n) return "";
+  if (n === 1) return `M${coords[0][0].toFixed(1)},${coords[0][1].toFixed(1)}`;
+  if (n === 2) {
+    return `M${coords[0][0].toFixed(1)},${coords[0][1].toFixed(1)} L${coords[1][0].toFixed(1)},${coords[1][1].toFixed(1)}`;
+  }
+  const dx = [], dy = [], m = [];
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = coords[i + 1][0] - coords[i][0] || 1e-6;
+    dy[i] = coords[i + 1][1] - coords[i][1];
+    m[i] = dy[i] / dx[i];
+  }
+  const tangents = new Array(n).fill(0);
+  tangents[0] = m[0];
+  tangents[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (m[i - 1] * m[i] <= 0) {
+      tangents[i] = 0;
+    } else {
+      const w1 = 2 * dx[i] + dx[i - 1];
+      const w2 = dx[i] + 2 * dx[i - 1];
+      tangents[i] = (w1 + w2) / (w1 / m[i - 1] + w2 / m[i]);
+    }
+  }
   let d = `M${coords[0][0].toFixed(1)},${coords[0][1].toFixed(1)}`;
-  for (let i = 0; i < coords.length - 1; i++) {
-    const p0 = coords[Math.max(0, i - 1)];
-    const p1 = coords[i];
-    const p2 = coords[i + 1];
-    const p3 = coords[Math.min(coords.length - 1, i + 2)];
-    const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
-    const cp1y = p1[1] + (p2[1] - p0[1]) / 6;
-    const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
-    const cp2y = p2[1] - (p3[1] - p1[1]) / 6;
-    d += ` C${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i] / 3;
+    const cp1x = coords[i][0] + h;
+    const cp1y = coords[i][1] + tangents[i] * h;
+    const cp2x = coords[i + 1][0] - h;
+    const cp2y = coords[i + 1][1] - tangents[i + 1] * h;
+    d += ` C${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${coords[i + 1][0].toFixed(1)},${coords[i + 1][1].toFixed(1)}`;
   }
   return d;
+}
+
+function syncViewBox(svg, fallbackW, H) {
+  const W = Math.max(240, Math.round(svg.clientWidth || fallbackW));
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  return W;
 }
 
 /* ---------- Chart 1: Throughput (Decode Area + Prefill Bars) ---------- */
 function renderThroughputChart() {
   const svg = $("tpChart");
-  const W = 640, H = 215, padL = 44, padR = 12, padT = 16, padB = 24;
+  const H = 215, W = syncViewBox(svg, 640, H);
+  const padL = 44, padR = 14, padT = 16, padB = 24;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const pts = historyPts;
 
@@ -1404,7 +1430,8 @@ function renderThroughputChart() {
 /* ---------- Chart 2: GPU Hardware Multi-Series Timeline ---------- */
 function renderHwChart() {
   const svg = $("hwChart");
-  const W = 640, H = 215, padL = 38, padR = 12, padT = 16, padB = 24;
+  const H = 215, W = syncViewBox(svg, 640, H);
+  const padL = 38, padR = 14, padT = 16, padB = 24;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const pts = historyPts;
 
@@ -1456,7 +1483,7 @@ function renderHwChart() {
 /* ---------- Spec Accept Length Mini Sparkline ---------- */
 function renderSpecSpark() {
   const svg = $("specSpark");
-  const W = 360, H = 68, pad = 6;
+  const H = 68, W = syncViewBox(svg, 360, H), pad = 6;
   const pts = historyPts.map((p) => p.spec_accept_len || 0);
   if (!pts.length) { svg.innerHTML = ""; return; }
   const maxV = Math.max(8, ...pts);
@@ -1490,7 +1517,8 @@ function renderBatches() {
 
   // Mini Bar Chart
   const svg = $("batchBarChart");
-  const W = 1200, H = 92, padL = 12, padR = 12, padT = 12, padB = 18;
+  const H = 92, W = syncViewBox(svg, 1200, H);
+  const padL = 12, padR = 12, padT = 12, padB = 18;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   if (!chrono.length) {
     svg.innerHTML = `<text x="${W / 2}" y="${H / 2 + 4}" text-anchor="middle" fill="#64748b" font-size="12" class="mono">No recent Prefill / Decode batches in current filter</text>`;
@@ -1569,10 +1597,12 @@ function bindChartHover(wrapId, svgId, crossId, padL, padR, renderTipHtml) {
   const wrap = $(wrapId);
   wrap.addEventListener("mousemove", (evt) => {
     if (!historyPts.length) return;
+    const svg = $(svgId);
     const rect = wrap.getBoundingClientRect();
+    const vbW = Math.max(240, Math.round(svg.clientWidth || rect.width || 640));
     const relX = (evt.clientX - rect.left) / rect.width;
-    const svgX = relX * 640;
-    const plotW = 640 - padL - padR;
+    const svgX = relX * vbW;
+    const plotW = vbW - padL - padR;
     const t = Math.max(0, Math.min(1, (svgX - padL) / plotW));
     const idx = historyPts.length > 1 ? Math.round(t * (historyPts.length - 1)) : 0;
     const pt = historyPts[idx];
@@ -1592,7 +1622,7 @@ function bindChartHover(wrapId, svgId, crossId, padL, padR, renderTipHtml) {
   });
 }
 
-bindChartHover("tpChartWrap", "tpChart", "tpCross", 44, 12, (pt) => `
+bindChartHover("tpChartWrap", "tpChart", "tpCross", 44, 14, (pt) => `
   <div class="tt-head">${fmtClock(pt.ts)} · ${escHtml(pt.phase)}</div>
   <div class="tt-row"><span style="color:#10b981;">Decode</span><strong>${fmtNum(pt.decode_tps, 1)} tok/s</strong></div>
   <div class="tt-row"><span style="color:#38bdf8;">Prefill</span><strong>${fmtNum(pt.prefill_tps, 1)} tok/s</strong></div>
@@ -1600,7 +1630,7 @@ bindChartHover("tpChartWrap", "tpChart", "tpCross", 44, 12, (pt) => `
   <div class="tt-row"><span style="color:#94a3b8;">KV Pool</span><strong>${fmtNum(pt.kv_pct, 1)}%</strong></div>
 `);
 
-bindChartHover("hwChartWrap", "hwChart", "hwCross", 38, 12, (pt) => `
+bindChartHover("hwChartWrap", "hwChart", "hwCross", 38, 14, (pt) => `
   <div class="tt-head">${fmtClock(pt.ts)} · GPU Telemetry</div>
   <div class="tt-row"><span style="color:#818cf8;">GPU Util</span><strong>${fmtNum(pt.gpu_util, 0)}%</strong></div>
   <div class="tt-row"><span style="color:#c084fc;">Mem Ctrl</span><strong>${fmtNum(pt.mem_util, 0)}%</strong></div>
@@ -1883,6 +1913,13 @@ $("batchTabs").addEventListener("click", (evt) => {
   if (!tab) return;
   batchFilter = tab.dataset.filter;
   $("batchTabs").querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
+  renderBatches();
+});
+
+window.addEventListener("resize", () => {
+  renderThroughputChart();
+  renderHwChart();
+  renderSpecSpark();
   renderBatches();
 });
 
