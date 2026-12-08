@@ -2707,11 +2707,15 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             total_bytes / (1024 * 1024),
         )
 
-    def _stage_visual_to_gpu(self, target_device: torch.device) -> None:
+    def _stage_visual_to_gpu(
+        self, target_device: torch.device, *, skip_blocks: bool = False
+    ) -> None:
         if self.visual is None:
             return
         pin = torch.cuda.is_available()
         for name, param in self.visual.named_parameters():
+            if skip_blocks and name.startswith("blocks."):
+                continue
             cached = self._visual_pinned_params.get(name)
             if cached is None or param.data is not cached:
                 cpu_tensor = param.detach().to(device="cpu", non_blocking=False)
@@ -2722,7 +2726,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             param.data = cached.to(device=target_device, non_blocking=True)
 
         for name, buf in self.visual.named_buffers():
-            if buf is None:
+            if buf is None or (skip_blocks and name.startswith("blocks.")):
                 continue
             cached = self._visual_pinned_buffers.get(name)
             if cached is None or buf is not cached:
@@ -2748,6 +2752,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 "cuda", torch.cuda.current_device()
             )
             torch.cuda.current_stream(device).synchronize()
+            copy_stream = getattr(self, "_visual_copy_stream", None)
+            if copy_stream is not None:
+                copy_stream.synchronize()
         for name, param in self.visual.named_parameters():
             cached = self._visual_pinned_params.get(name)
             if cached is not None:
@@ -2788,10 +2795,110 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 if torch.cuda.is_available()
                 else torch.device("cpu")
             )
-        self._stage_visual_to_gpu(target_device)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        blocks = getattr(self.visual, "blocks", None)
+        use_streaming = (
+            target_device.type == "cuda"
+            and blocks is not None
+            and len(blocks) > 0
+        )
+        if not use_streaming:
+            self._stage_visual_to_gpu(target_device)
+            try:
+                return super()._get_visual_feature(items, grid_thw)
+            finally:
+                self._restore_visual_to_pinned_cpu()
+
+        # Layer-by-layer double-buffered streaming: keeps only ~1-2 ViT blocks (~60 MiB)
+        # on GPU at a time instead of staging the entire 853 MiB visual tower at once.
+        copy_stream = getattr(self, "_visual_copy_stream", None)
+        if copy_stream is None:
+            copy_stream = torch.cuda.Stream(device=target_device)
+            self._visual_copy_stream = copy_stream
+
+        self._stage_visual_to_gpu(target_device, skip_blocks=True)
+        num_blocks = len(blocks)
+        prefetched: dict[int, tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], torch.cuda.Event]] = {}
+        hooks = []
+
+        def _prefetch_block(idx: int) -> None:
+            if idx < 0 or idx >= num_blocks or idx in prefetched:
+                return
+            blk = blocks[idx]
+            prefix = f"blocks.{idx}."
+            gpu_params: dict[str, torch.Tensor] = {}
+            gpu_bufs: dict[str, torch.Tensor] = {}
+            ev = torch.cuda.Event()
+            with torch.cuda.stream(copy_stream):
+                for name, _ in blk.named_parameters():
+                    full_name = prefix + name
+                    cached = self._visual_pinned_params.get(full_name)
+                    if cached is not None:
+                        gpu_params[name] = cached.to(device=target_device, non_blocking=True)
+                for name, buf in blk.named_buffers():
+                    if buf is None:
+                        continue
+                    full_name = prefix + name
+                    cached = self._visual_pinned_buffers.get(full_name)
+                    if cached is not None:
+                        gpu_bufs[name] = cached.to(device=target_device, non_blocking=True)
+                ev.record(copy_stream)
+            prefetched[idx] = (gpu_params, gpu_bufs, ev)
+
+        def _make_pre_hook(idx: int):
+            def _pre_hook(mod, inputs):
+                if idx not in prefetched:
+                    _prefetch_block(idx)
+                gpu_params, gpu_bufs, ev = prefetched.pop(idx)
+                cur_stream = torch.cuda.current_stream(target_device)
+                cur_stream.wait_event(ev)
+                for name, param in mod.named_parameters():
+                    t = gpu_params.get(name)
+                    if t is not None:
+                        t.record_stream(cur_stream)
+                        param.data = t
+                for name, buf in mod.named_buffers():
+                    if buf is None:
+                        continue
+                    t = gpu_bufs.get(name)
+                    if t is not None:
+                        t.record_stream(cur_stream)
+                        parent_name, _, attr_name = name.rpartition(".")
+                        parent = mod.get_submodule(parent_name) if parent_name else mod
+                        parent._buffers[attr_name] = t
+                if idx + 1 < num_blocks:
+                    _prefetch_block(idx + 1)
+            return _pre_hook
+
+        def _make_post_hook(idx: int):
+            prefix = f"blocks.{idx}."
+            def _post_hook(mod, inputs, output):
+                for name, param in mod.named_parameters():
+                    cached = self._visual_pinned_params.get(prefix + name)
+                    if cached is not None:
+                        param.data = cached
+                for name, buf in mod.named_buffers():
+                    if buf is None:
+                        continue
+                    cached = self._visual_pinned_buffers.get(prefix + name)
+                    if cached is not None:
+                        parent_name, _, attr_name = name.rpartition(".")
+                        parent = mod.get_submodule(parent_name) if parent_name else mod
+                        parent._buffers[attr_name] = cached
+            return _post_hook
+
         try:
+            for idx, blk in enumerate(blocks):
+                hooks.append(blk.register_forward_pre_hook(_make_pre_hook(idx)))
+                hooks.append(blk.register_forward_hook(_make_post_hook(idx)))
+            _prefetch_block(0)
             return super()._get_visual_feature(items, grid_thw)
         finally:
+            for h in hooks:
+                h.remove()
+            prefetched.clear()
             self._restore_visual_to_pinned_cpu()
 
     def get_embed_and_head(self):

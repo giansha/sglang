@@ -273,6 +273,14 @@ def _collect_prometheus_metrics() -> Dict[str, Any]:
     _PREV_COUNTERS["gen_tokens"] = gen_total
     _PREV_COUNTERS["cached_tokens"] = cached_total
 
+    gauge_hit_rate = metrics.get("sglang:cache_hit_rate", 0.0)
+    cum_hit_rate = (
+        min(1.0, max(0.0, cached_total / prompt_total))
+        if prompt_total > 0
+        else 0.0
+    )
+    effective_hit_rate = gauge_hit_rate if gauge_hit_rate > 0 else cum_hit_rate
+
     return {
         "enabled": enabled,
         "num_running_reqs": int(metrics.get("sglang:num_running_reqs", 0)),
@@ -291,7 +299,8 @@ def _collect_prometheus_metrics() -> Dict[str, Any]:
         "mamba_used_tokens": int(metrics.get("sglang:mamba_used_tokens", 0)),
         "mamba_available_tokens": int(metrics.get("sglang:mamba_available_tokens", 0)),
         "mamba_evictable_tokens": int(metrics.get("sglang:mamba_evictable_tokens", 0)),
-        "cache_hit_rate": round(metrics.get("sglang:cache_hit_rate", 0.0), 4),
+        "cache_hit_rate": round(effective_hit_rate, 4),
+        "cache_hit_rate_cumulative": round(cum_hit_rate, 4),
         "spec_accept_length": round(metrics.get("sglang:spec_accept_length", 0.0), 2),
         "spec_accept_rate": round(metrics.get("sglang:spec_accept_rate", 0.0), 4),
         "prompt_tokens_total": int(prompt_total),
