@@ -1236,7 +1236,12 @@ class ChatCompletionRequest(PDRoutingFields):
 
         effort = _alias_off_effort(values.get("reasoning_effort"))
         if effort is not None:
-            thinking = effort != "none"
+            is_zero_effort = (
+                isinstance(effort, (int, float))
+                and not isinstance(effort, bool)
+                and effort == 0
+            )
+            thinking = effort != "none" and not is_zero_effort
         if thinking_type is not None:
             thinking = thinking_type != "disabled"
         elif isinstance(thinking_config, dict) and thinking is None:

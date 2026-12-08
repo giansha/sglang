@@ -179,14 +179,18 @@ class TestQwen4PatchAOffload(unittest.TestCase):
         from sglang.srt.models.qwen4_exp import Qwen4ExpPinnedHostEmbedding
 
         dummy = nn.Module()
+        dummy.quant_config = None
         dummy.quant_method = UnquantizedEmbeddingMethod()
         dummy.weight = nn.Parameter(
             torch.empty((32, 64), dtype=torch.bfloat16, device="meta"),
             requires_grad=False,
         )
+        dummy.enable_tp = False
         dummy.tp_rank = 0
         dummy.tp_size = 1
         dummy.use_attn_tp_group = False
+        dummy.padding_size = 64
+        dummy.use_presharded_weights = False
         dummy.shard_indices = _DummyEmbedShardIndices()
         dummy.num_embeddings = 32
         dummy.num_embeddings_padded = 32
@@ -241,6 +245,7 @@ class TestQwen4PatchAOffload(unittest.TestCase):
             self.assertAlmostEqual(float(out[1, 0].item()), -2.25, places=3)
 
     def test_visual_offload_stage_and_restore_on_success_and_error(self):
+        from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
         from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 
         class _MockVisual(nn.Module):
@@ -257,36 +262,26 @@ class TestQwen4PatchAOffload(unittest.TestCase):
             def dtype(self):
                 return self.proj.weight.dtype
 
-        class _BaseMock(nn.Module):
-            def _get_visual_feature(self, items, grid_thw):
-                if items == "fail":
-                    raise RuntimeError("boom")
-                expected = "cuda" if torch.cuda.is_available() else "cpu"
-                assert self.visual.device.type == expected, self.visual.device
-                assert self.visual.inv_freq.device.type == expected
-                x = torch.ones((2, 16), dtype=torch.bfloat16, device=self.visual.device)
-                return self.visual.proj(x)
+        def _fake_super_get_visual_feature(self_model, items, grid_thw):
+            if items == "fail":
+                raise RuntimeError("boom")
+            expected = "cuda" if torch.cuda.is_available() else "cpu"
+            assert self_model.visual.device.type == expected, self_model.visual.device
+            assert self_model.visual.inv_freq.device.type == expected
+            x = torch.ones((2, 16), dtype=torch.bfloat16, device=self_model.visual.device)
+            return self_model.visual.proj(x)
 
-        class _TestModel(_BaseMock):
-            _offload_visual_to_cpu = Qwen4ExpForConditionalGeneration._offload_visual_to_cpu
-            _stage_visual_to_gpu = Qwen4ExpForConditionalGeneration._stage_visual_to_gpu
-            _restore_visual_to_pinned_cpu = (
-                Qwen4ExpForConditionalGeneration._restore_visual_to_pinned_cpu
-            )
-            _get_visual_feature = Qwen4ExpForConditionalGeneration._get_visual_feature
+        model = object.__new__(Qwen4ExpForConditionalGeneration)
+        nn.Module.__init__(model)
+        model.visual = _MockVisual()
+        if torch.cuda.is_available():
+            model.visual.to("cuda")
+        model._visual_offload_enabled = True
+        model._visual_offloaded = False
+        model._visual_pinned_params = {}
+        model._visual_pinned_buffers = {}
+        model._visual_device_target = None
 
-            def __init__(self):
-                super().__init__()
-                self.visual = _MockVisual()
-                if torch.cuda.is_available():
-                    self.visual.to("cuda")
-                self._visual_offload_enabled = True
-                self._visual_offloaded = False
-                self._visual_pinned_params = {}
-                self._visual_pinned_buffers = {}
-                self._visual_device_target = None
-
-        model = _TestModel()
         model._offload_visual_to_cpu()
         self.assertTrue(model._visual_offloaded)
         self.assertEqual(model.visual.proj.weight.device.type, "cpu")
@@ -294,19 +289,24 @@ class TestQwen4PatchAOffload(unittest.TestCase):
         if torch.cuda.is_available():
             self.assertTrue(model.visual.proj.weight.is_pinned())
 
-        out = model._get_visual_feature([], torch.ones((1, 3), dtype=torch.long))
-        self.assertEqual(out.shape, (2, 16))
-        # Restored back to pinned CPU immediately after call
-        self.assertTrue(model._visual_offloaded)
-        self.assertEqual(model.visual.proj.weight.device.type, "cpu")
-        self.assertEqual(model.visual.inv_freq.device.type, "cpu")
+        with patch.object(
+            Qwen3VLForConditionalGeneration,
+            "_get_visual_feature",
+            _fake_super_get_visual_feature,
+        ):
+            out = model._get_visual_feature([], torch.ones((1, 3), dtype=torch.long))
+            self.assertEqual(out.shape, (2, 16))
+            # Restored back to pinned CPU immediately after call
+            self.assertTrue(model._visual_offloaded)
+            self.assertEqual(model.visual.proj.weight.device.type, "cpu")
+            self.assertEqual(model.visual.inv_freq.device.type, "cpu")
 
-        # Also restored cleanly when an exception happens inside super()._get_visual_feature
-        with self.assertRaises(RuntimeError):
-            model._get_visual_feature("fail", torch.ones((1, 3), dtype=torch.long))
-        self.assertTrue(model._visual_offloaded)
-        self.assertEqual(model.visual.proj.weight.device.type, "cpu")
-        self.assertEqual(model.visual.inv_freq.device.type, "cpu")
+            # Also restored cleanly when an exception happens inside super()._get_visual_feature
+            with self.assertRaises(RuntimeError):
+                model._get_visual_feature("fail", torch.ones((1, 3), dtype=torch.long))
+            self.assertTrue(model._visual_offloaded)
+            self.assertEqual(model.visual.proj.weight.device.type, "cpu")
+            self.assertEqual(model.visual.inv_freq.device.type, "cpu")
 
     def test_env_flags(self):
         from sglang.srt.models.qwen4_exp import (
