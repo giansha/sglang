@@ -990,6 +990,21 @@ def _gather_ple_embedding_from_pinned_kernel(
     )
 
 
+def _qwen4_env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _qwen4_offload_embed_tokens_enabled() -> bool:
+    return _qwen4_env_flag("SGLANG_QWEN4_OFFLOAD_EMBED_TOKENS", default=False)
+
+
+def _qwen4_offload_visual_enabled() -> bool:
+    return _qwen4_env_flag("SGLANG_QWEN4_OFFLOAD_VISUAL", default=False)
+
+
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """PLE table read directly from host memory (pinned, or a file-backed mmap).
 
@@ -1080,10 +1095,23 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         cpu_weight.weight_loader = self.weight_loader
         self.register_parameter("weight", cpu_weight)
         # The scale is tiny; keep it with the model instead of offloading it
-        # with the table.
-        self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
+        # with the table. Standard embed_tokens tables have no weight_scale.
+        weight_scale = getattr(embedding, "weight_scale", None)
+        if weight_scale is not None:
+            self.register_buffer("weight_scale", weight_scale, persistent=True)
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
+
+    def _apply(self, fn, recurse: bool = True):
+        # Keep the offloaded host embedding table resident on CPU (pinned or
+        # file-backed) even if a caller invokes model.cuda() or model.to(device).
+        if recurse:
+            for module in self.children():
+                module._apply(fn)
+        for key, buf in self._buffers.items():
+            if buf is not None:
+                self._buffers[key] = fn(buf)
+        return self
 
     def allocate_output(
         self, shape: Tuple[int, ...], device: torch.device
@@ -1120,6 +1148,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             table, ids = self.weight, flat_ids
             vocab_start = self.shard_indices.org_vocab_start_index
             vocab_end = self.shard_indices.org_vocab_end_index
+            if not flat_ids.is_cuda:
+                in_range = (ids >= vocab_start) & (ids < vocab_end)
+                local_ids = (ids - vocab_start).clamp(0, max(table.shape[0] - 1, 0))
+                gathered = table.data[local_ids].to(torch.bfloat16)
+                gathered = torch.where(
+                    in_range.unsqueeze(-1), gathered, torch.zeros_like(gathered)
+                )
+                output.copy_(gathered.view_as(output))
+                return output
             if self._gathers_on_host(flat_ids):
                 table, ids = self._stage_rows(flat_ids, vocab_start, vocab_end)
                 vocab_start, vocab_end = 0, table.shape[0]
@@ -2333,12 +2370,33 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
         if not self.pp_group.is_first_rank:
             return PPMissingLayer()
-        return VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            org_num_embeddings=config.vocab_size,
-            use_attn_tp_group=is_dp_attention_enabled(),
+        offload_embed = _qwen4_offload_embed_tokens_enabled() and not getattr(
+            config, "tie_word_embeddings", False
         )
+        with torch.device("meta") if offload_embed else nullcontext():
+            embed_tokens = VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                org_num_embeddings=config.vocab_size,
+                use_attn_tp_group=is_dp_attention_enabled(),
+            )
+        if offload_embed:
+            backend = os.environ.get(
+                "SGLANG_QWEN4_OFFLOAD_EMBED_BACKEND",
+                getattr(config, "ple_offload_backend", "pinned"),
+            )
+            embed_tokens = Qwen4ExpPinnedHostEmbedding(
+                embed_tokens,
+                backend=backend,
+                table_dir=getattr(config, "ple_offload_dir", None),
+            )
+            logger.info(
+                "Offloaded Qwen4-Exp embed_tokens to host memory (backend=%s, shape=%s, dtype=%s)",
+                backend,
+                tuple(embed_tokens.weight.shape),
+                embed_tokens.weight.dtype,
+            )
+        return embed_tokens
 
     def __init__(
         self,
@@ -2596,6 +2654,145 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.deepstack_visual_indexes = (
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
+        self._visual_offload_enabled = (
+            _qwen4_offload_visual_enabled() and self.visual is not None
+        )
+        self._visual_offloaded = False
+        self._visual_pinned_params: dict[str, torch.Tensor] = {}
+        self._visual_pinned_buffers: dict[str, torch.Tensor] = {}
+        self._visual_device_target: Optional[torch.device] = None
+
+    def _offload_visual_to_cpu(self) -> None:
+        if self.visual is None:
+            return
+        first_param = next(self.visual.parameters(), None)
+        if first_param is not None and first_param.device.type == "cuda":
+            self._visual_device_target = first_param.device
+        elif self._visual_device_target is None and torch.cuda.is_available():
+            self._visual_device_target = torch.device(
+                "cuda", torch.cuda.current_device()
+            )
+
+        pin = torch.cuda.is_available()
+        total_bytes = 0
+        self._visual_pinned_params = {}
+        self._visual_pinned_buffers = {}
+        for name, param in self.visual.named_parameters():
+            cpu_tensor = param.detach().to(device="cpu", non_blocking=False)
+            if pin and not cpu_tensor.is_pinned():
+                cpu_tensor = cpu_tensor.pin_memory()
+            self._visual_pinned_params[name] = cpu_tensor
+            param.data = cpu_tensor
+            total_bytes += cpu_tensor.numel() * cpu_tensor.element_size()
+
+        for name, buf in self.visual.named_buffers():
+            if buf is None:
+                continue
+            cpu_buf = buf.detach().to(device="cpu", non_blocking=False)
+            if pin and not cpu_buf.is_pinned():
+                cpu_buf = cpu_buf.pin_memory()
+            self._visual_pinned_buffers[name] = cpu_buf
+            parent_name, _, attr_name = name.rpartition(".")
+            parent = (
+                self.visual.get_submodule(parent_name) if parent_name else self.visual
+            )
+            parent._buffers[attr_name] = cpu_buf
+            total_bytes += cpu_buf.numel() * cpu_buf.element_size()
+
+        self._visual_offloaded = True
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        logger.info(
+            "Offloaded Qwen4-Exp visual tower to pinned CPU RAM (%.2f MiB)",
+            total_bytes / (1024 * 1024),
+        )
+
+    def _stage_visual_to_gpu(self, target_device: torch.device) -> None:
+        if self.visual is None:
+            return
+        pin = torch.cuda.is_available()
+        for name, param in self.visual.named_parameters():
+            cached = self._visual_pinned_params.get(name)
+            if cached is None or param.data is not cached:
+                cpu_tensor = param.detach().to(device="cpu", non_blocking=False)
+                if pin and not cpu_tensor.is_pinned():
+                    cpu_tensor = cpu_tensor.pin_memory()
+                self._visual_pinned_params[name] = cpu_tensor
+                cached = cpu_tensor
+            param.data = cached.to(device=target_device, non_blocking=True)
+
+        for name, buf in self.visual.named_buffers():
+            if buf is None:
+                continue
+            cached = self._visual_pinned_buffers.get(name)
+            if cached is None or buf is not cached:
+                cpu_buf = buf.detach().to(device="cpu", non_blocking=False)
+                if pin and not cpu_buf.is_pinned():
+                    cpu_buf = cpu_buf.pin_memory()
+                self._visual_pinned_buffers[name] = cpu_buf
+                cached = cpu_buf
+            parent_name, _, attr_name = name.rpartition(".")
+            parent = (
+                self.visual.get_submodule(parent_name) if parent_name else self.visual
+            )
+            parent._buffers[attr_name] = cached.to(
+                device=target_device, non_blocking=True
+            )
+        self._visual_offloaded = False
+
+    def _restore_visual_to_pinned_cpu(self) -> None:
+        if self.visual is None:
+            return
+        if torch.cuda.is_available():
+            device = self._visual_device_target or torch.device(
+                "cuda", torch.cuda.current_device()
+            )
+            torch.cuda.current_stream(device).synchronize()
+        for name, param in self.visual.named_parameters():
+            cached = self._visual_pinned_params.get(name)
+            if cached is not None:
+                param.data = cached
+            elif param.device.type != "cpu":
+                param.data = param.detach().to(device="cpu", non_blocking=False)
+        for name, buf in self.visual.named_buffers():
+            if buf is None:
+                continue
+            cached = self._visual_pinned_buffers.get(name)
+            parent_name, _, attr_name = name.rpartition(".")
+            parent = (
+                self.visual.get_submodule(parent_name) if parent_name else self.visual
+            )
+            if cached is not None:
+                parent._buffers[attr_name] = cached
+            elif buf.device.type != "cpu":
+                parent._buffers[attr_name] = buf.detach().to(
+                    device="cpu", non_blocking=False
+                )
+        self._visual_offloaded = True
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _get_visual_feature(
+        self, items, grid_thw: torch.Tensor
+    ) -> torch.Tensor:
+        if (
+            not self._visual_offload_enabled
+            or self.visual is None
+            or not self._visual_offloaded
+        ):
+            return super()._get_visual_feature(items, grid_thw)
+        target_device = self._visual_device_target
+        if target_device is None:
+            target_device = (
+                torch.device("cuda", torch.cuda.current_device())
+                if torch.cuda.is_available()
+                else torch.device("cpu")
+            )
+        self._stage_visual_to_gpu(target_device)
+        try:
+            return super()._get_visual_feature(items, grid_thw)
+        finally:
+            self._restore_visual_to_pinned_cpu()
 
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
@@ -3028,6 +3225,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+
+        if self._visual_offload_enabled and self.visual is not None:
+            self._offload_visual_to_cpu()
 
         return loaded_params
 

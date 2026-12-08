@@ -180,6 +180,30 @@ _RESPONSE_OUTPUT = TypeAdapter(ResponsesResponse.model_fields["output"].annotati
 class OpenAIServingResponses(OpenAIServingChat):
     """Handler for /v1/responses requests"""
 
+    def _is_qwen4_responses_thinking_enabled(
+        self,
+        request: ResponsesRequest,
+        processed_messages: Optional[MessageProcessingResult],
+    ) -> bool:
+        effort = request.reasoning.effort if request.reasoning is not None else None
+        if effort is not None:
+            from sglang.srt.entrypoints.openai.serving_chat import (
+                _qwen4_reasoning_effort,
+            )
+
+            try:
+                return _qwen4_reasoning_effort(effort) != "off"
+            except ValueError:
+                pass
+        if processed_messages is not None and self.reasoning_parser:
+            return bool(processed_messages.require_reasoning)
+        ctk = self.default_chat_template_kwargs or {}
+        if isinstance(ctk.get("enable_thinking"), bool):
+            return ctk["enable_thinking"]
+        if ctk.get("reasoning_effort") in ("off", "none", 0):
+            return False
+        return True
+
     def __init__(
         self,
         tokenizer_manager: TokenizerManager,
@@ -503,9 +527,14 @@ class OpenAIServingResponses(OpenAIServingChat):
                     # only expanded engine-side), so default_max_tokens was
                     # overestimated and triggered spurious context-length 400s.
                     # See issue #29287.
+                    default_sampling_params = self._resolve_default_sampling_params(
+                        self._is_qwen4_responses_thinking_enabled(
+                            request, processed_messages
+                        )
+                    )
                     sampling_params = request.to_sampling_params(
                         None,
-                        self.default_sampling_params,
+                        default_sampling_params,
                         stop=(
                             processed_messages.stop
                             if processed_messages

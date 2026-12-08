@@ -387,6 +387,22 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
 
 
 _QWEN4_TEMPLATE_KWARGS = ("enable_thinking", "reasoning_effort", "preserve_thinking")
+_QWEN4_THINKING_SAMPLING_DEFAULTS: dict[str, Any] = {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
+_QWEN4_NON_THINKING_SAMPLING_DEFAULTS: dict[str, Any] = {
+    "temperature": 0.7,
+    "top_p": 0.80,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 1.5,
+    "repetition_penalty": 1.0,
+}
 _QWEN4_REASONING_EFFORTS = {
     "none": "off",
     "off": "off",
@@ -479,6 +495,41 @@ class OpenAIServingChat(OpenAIServingBase):
 
     _default_sampling_params_logged = False
 
+    @staticmethod
+    def _is_qwen4_thinking_enabled(request: ChatCompletionRequest) -> bool:
+        ctk = request.chat_template_kwargs or {}
+        enable_thinking = ctk.get("enable_thinking")
+        if isinstance(enable_thinking, bool):
+            return enable_thinking
+        effort = ctk.get("reasoning_effort", request.reasoning_effort)
+        if effort is not None:
+            try:
+                return _qwen4_reasoning_effort(effort) != "off"
+            except ValueError:
+                pass
+        if (
+            isinstance(request.thinking, dict)
+            and request.thinking.get("type") == "disabled"
+        ):
+            return False
+        return True
+
+    def _resolve_default_sampling_params(
+        self, thinking_enabled: bool
+    ) -> Dict[str, Any]:
+        base = dict(self.default_sampling_params or {})
+        if not self.uses_qwen4_thinking_kwargs:
+            return base
+        if getattr(self, "sampling_defaults", "model") != "model":
+            return base
+        if thinking_enabled:
+            resolved = dict(_QWEN4_THINKING_SAMPLING_DEFAULTS)
+            resolved.update(base)
+            return resolved
+        resolved = dict(base)
+        resolved.update(_QWEN4_NON_THINKING_SAMPLING_DEFAULTS)
+        return resolved
+
     async def handle_request(self, request, raw_request):
         if self._doc_splitter is not None:
             return await self._doc_splitter.handle_request(request, raw_request)
@@ -496,6 +547,7 @@ class OpenAIServingChat(OpenAIServingBase):
         self.default_chat_template_kwargs = (
             get_serving().default_chat_template_kwargs or {}
         )
+        self.sampling_defaults = getattr(get_serving(), "sampling_defaults", "model")
         self._reasoning_detector = None
         if self.reasoning_parser:
             try:
@@ -1385,10 +1437,13 @@ class OpenAIServingChat(OpenAIServingBase):
 
         # Process messages and apply chat template
         processed_messages = self._process_messages(request, is_multimodal)
+        model_generation_config = self._resolve_default_sampling_params(
+            self._is_qwen4_thinking_enabled(request)
+        )
         # Build sampling parameters
         sampling_params = request.to_sampling_params(
             stop=processed_messages.stop,
-            model_generation_config=self.default_sampling_params,
+            model_generation_config=model_generation_config,
             tool_call_constraint=processed_messages.tool_call_constraint,
             renderer_handles_response_format=(
                 self._encoding_adapter is not None

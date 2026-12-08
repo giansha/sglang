@@ -1322,6 +1322,18 @@ class ChatCompletionRequest(PDRoutingFields):
             else self.chat_template_kwargs.get("spaces_between_special_tokens", True)
         )
 
+        presence_penalty = (
+            self.presence_penalty
+            if (
+                "presence_penalty" in self.model_fields_set
+                and self.presence_penalty is not None
+            )
+            else model_generation_config.get(
+                "presence_penalty",
+                self.presence_penalty if self.presence_penalty is not None else 0.0,
+            )
+        )
+
         sampling_params = {
             "temperature": get_param("temperature"),
             "max_new_tokens": self.effective_max_tokens,
@@ -1332,7 +1344,7 @@ class ChatCompletionRequest(PDRoutingFields):
             "top_p": get_param("top_p"),
             "top_k": get_param("top_k"),
             "min_p": get_param("min_p"),
-            "presence_penalty": self.presence_penalty,
+            "presence_penalty": presence_penalty,
             "frequency_penalty": self.frequency_penalty,
             "repetition_penalty": get_param("repetition_penalty"),
             "regex": self.regex,
@@ -2307,6 +2319,18 @@ class ResponsesRequest(PDRoutingFields):
         if top_p is None:
             top_p = default_params.get("top_p", self._DEFAULT_SAMPLING_PARAMS["top_p"])
 
+        presence_penalty = (
+            self.presence_penalty
+            if (
+                "presence_penalty" in self.model_fields_set
+                and self.presence_penalty is not None
+            )
+            else default_params.get(
+                "presence_penalty",
+                self.presence_penalty if self.presence_penalty is not None else 0.0,
+            )
+        )
+
         # Omit None entries so they fall through to ``--preferred-sampling-params``
         # rather than overriding it with a literal default.
         params: dict[str, Any] = {
@@ -2314,15 +2338,22 @@ class ResponsesRequest(PDRoutingFields):
             "temperature": temperature,
             "top_p": top_p,
             "frequency_penalty": self.frequency_penalty,
-            "presence_penalty": self.presence_penalty,
+            "presence_penalty": presence_penalty,
             "stop": self.stop if stop is None else stop,
         }
-        if self.top_k is not None:
-            params["top_k"] = self.top_k
-        if self.min_p is not None:
-            params["min_p"] = self.min_p
-        if self.repetition_penalty is not None:
-            params["repetition_penalty"] = self.repetition_penalty
+        top_k = self.top_k if self.top_k is not None else default_params.get("top_k")
+        if top_k is not None:
+            params["top_k"] = top_k
+        min_p = self.min_p if self.min_p is not None else default_params.get("min_p")
+        if min_p is not None:
+            params["min_p"] = min_p
+        repetition_penalty = (
+            self.repetition_penalty
+            if self.repetition_penalty is not None
+            else default_params.get("repetition_penalty")
+        )
+        if repetition_penalty is not None:
+            params["repetition_penalty"] = repetition_penalty
 
         # Apply any additional default parameters
         for key, value in default_params.items():
