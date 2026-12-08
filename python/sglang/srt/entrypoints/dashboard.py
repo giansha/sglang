@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 _BOOT_TIME = time.time()
 _GPU_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_ENGINE_STATE_CACHE: Dict[str, Any] = {"ts": 0.0, "st0": {}}
 _PREV_COUNTERS: Dict[str, float] = {
     "ts": 0.0,
     "prompt_tokens": 0.0,
@@ -434,8 +435,17 @@ async def _capture_snapshot(get_global_state: Any, force: bool = False) -> Dict[
             tm = getattr(global_state, "tokenizer_manager", None)
             if tm is not None:
                 sa = tm.server_args
-                internal_states = await tm.get_internal_state()
-                st0 = internal_states[0] if internal_states else {}
+                if (now_mono - _ENGINE_STATE_CACHE["ts"]) >= 10.0 or not _ENGINE_STATE_CACHE["st0"]:
+                    try:
+                        internal_states = await asyncio.wait_for(
+                            tm.get_internal_state(), timeout=1.5
+                        )
+                        if internal_states:
+                            _ENGINE_STATE_CACHE["st0"] = internal_states[0]
+                            _ENGINE_STATE_CACHE["ts"] = now_mono
+                    except Exception:
+                        pass
+                st0 = _ENGINE_STATE_CACHE["st0"] or {}
                 mem_usage = st0.get("memory_usage", {}) or {}
                 engine_info = {
                     "model": sa.served_model_name or sa.model_path,
@@ -520,8 +530,22 @@ def _ensure_background_sampler(get_global_state: Any) -> None:
         pass
 
 
+class _DashboardAccessLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+            if "/dashboard/api/telemetry" in msg and " 200" in msg:
+                return False
+        except Exception:
+            pass
+        return True
+
+
 def register_dashboard_routes(app: FastAPI, get_global_state: Any) -> None:
     """Mount /dashboard and /dashboard/api/telemetry directly onto SGLang's FastAPI app."""
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _DashboardAccessLogFilter) for f in access_logger.filters):
+        access_logger.addFilter(_DashboardAccessLogFilter())
 
     @app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
     async def dashboard_page():
