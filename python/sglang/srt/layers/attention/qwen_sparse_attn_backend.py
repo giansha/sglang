@@ -1865,6 +1865,26 @@ class QwenSparseAttnBackend(AttentionBackend):
             kv_scales = (None, None)
         else:
             k_cache, v_cache, kv_scales = fp4_kv
+        if fp4_kv is None and save_kv_cache and q.is_cuda and not is_fresh_unpadded:
+            # Read selected top-k tokens directly from the paged KV pool instead of
+            # allocating & copying a full [total_k, heads, dim] bf16 packed_k/v every chunk.
+            slot_table = (
+                req_to_token[:, :max_seqlen].contiguous()
+                if self._kv_shard_pool is not None
+                else req_to_token[req_indices, :max_seqlen].contiguous()
+            )
+            output = sparse_gqa_paged_prefill_triton(
+                q.contiguous(),
+                k_cache,
+                v_cache,
+                slot_table,
+                topk_indices,
+                cu_seqlens_q,
+                sequence_lens_tensor,
+                layer.scaling,
+                max_q=max(extend_lens, default=1),
+            )
+            return self._pad_extend_output(output, num_output_rows)
         packed_k, packed_v = pack_qsa_prefill_kv(
             k=k_cache,
             v=v_cache,
