@@ -1005,6 +1005,10 @@ def _qwen4_offload_visual_enabled() -> bool:
     return _qwen4_env_flag("SGLANG_QWEN4_OFFLOAD_VISUAL", default=False)
 
 
+def _qwen4_visual_cpu_enabled() -> bool:
+    return _qwen4_env_flag("SGLANG_QWEN4_VISUAL_CPU", default=False)
+
+
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """PLE table read directly from host memory (pinned, or a file-backed mmap).
 
@@ -2654,8 +2658,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.deepstack_visual_indexes = (
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
+        self._visual_cpu_compute = (
+            _qwen4_visual_cpu_enabled() and self.visual is not None
+        )
         self._visual_offload_enabled = (
-            _qwen4_offload_visual_enabled() and self.visual is not None
+            (_qwen4_offload_visual_enabled() or self._visual_cpu_compute)
+            and self.visual is not None
         )
         self._visual_offloaded = False
         self._visual_pinned_params: dict[str, torch.Tensor] = {}
@@ -2673,7 +2681,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 "cuda", torch.cuda.current_device()
             )
 
-        pin = torch.cuda.is_available()
+        pin = torch.cuda.is_available() and not self._visual_cpu_compute
         total_bytes = 0
         self._visual_pinned_params = {}
         self._visual_pinned_buffers = {}
@@ -2700,11 +2708,28 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             total_bytes += cpu_buf.numel() * cpu_buf.element_size()
 
         self._visual_offloaded = True
+        if self._visual_cpu_compute:
+            from sglang.srt.layers.attention.vision import VisionSdpaAttention
+
+            for blk in getattr(self.visual, "blocks", []):
+                attn = getattr(blk, "attn", None)
+                if attn is not None and getattr(attn, "qkv_backend_name", None) != "sdpa":
+                    attn.qkv_backend = VisionSdpaAttention(
+                        head_dim=attn.head_size,
+                        num_heads=attn.num_attention_heads_per_partition,
+                        num_kv_heads=attn.num_attention_kv_heads_per_partition,
+                        flatten_batch=True,
+                        softmax_scale=attn.softmax_scale,
+                    )
+                    attn.qkv_backend_name = "sdpa"
+                    attn.pass_strided_qkv = False
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         logger.info(
-            "Offloaded Qwen4-Exp visual tower to pinned CPU RAM (%.2f MiB)",
+            "Offloaded Qwen4-Exp visual tower to %s CPU RAM (%.2f MiB, cpu_compute=%s)",
+            "pinned" if pin else "host",
             total_bytes / (1024 * 1024),
+            self._visual_cpu_compute,
         )
 
     def _stage_visual_to_gpu(
@@ -2795,6 +2820,18 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 if torch.cuda.is_available()
                 else torch.device("cpu")
             )
+        if self._visual_cpu_compute:
+            prev_threads = torch.get_num_threads()
+            cpu_threads = max(1, os.cpu_count() or prev_threads)
+            try:
+                if cpu_threads > prev_threads:
+                    torch.set_num_threads(cpu_threads)
+                visual_features = super()._get_visual_feature(items, grid_thw)
+            finally:
+                if torch.get_num_threads() != prev_threads:
+                    torch.set_num_threads(prev_threads)
+            return visual_features.to(device=target_device, non_blocking=True)
+
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
