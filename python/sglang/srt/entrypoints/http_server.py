@@ -124,6 +124,7 @@ from sglang.srt.entrypoints.openai.serving_tokenize import (
 from sglang.srt.entrypoints.openai.serving_transcription import (
     OpenAIServingTranscription,
 )
+from sglang.srt.entrypoints.dashboard import register_dashboard_routes
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.entrypoints.server_utils import (
     add_prometheus_middleware,
@@ -936,6 +937,9 @@ async def server_info(request: Request):
             }
         )
     )
+
+
+register_dashboard_routes(app, _global_state)
 
 
 # example usage:
