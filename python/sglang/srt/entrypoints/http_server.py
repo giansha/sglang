@@ -939,7 +939,7 @@ async def server_info(request: Request):
     )
 
 
-register_dashboard_routes(app, _global_state)
+register_dashboard_routes(app, lambda: _global_state)
 
 
 # example usage:

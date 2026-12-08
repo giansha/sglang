@@ -320,7 +320,7 @@ def _derive_pd_phase(prom: Dict[str, Any], recent_batches: List[Dict[str, str]])
     return "IDLE"
 
 
-def register_dashboard_routes(app: FastAPI, global_state: Any) -> None:
+def register_dashboard_routes(app: FastAPI, get_global_state: Any) -> None:
     """Mount /dashboard and /dashboard/api/telemetry directly onto SGLang's FastAPI app."""
 
     @app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
@@ -340,6 +340,9 @@ def register_dashboard_routes(app: FastAPI, global_state: Any) -> None:
 
         engine_info: Dict[str, Any] = {}
         try:
+            global_state = (
+                get_global_state() if callable(get_global_state) else get_global_state
+            )
             tm = getattr(global_state, "tokenizer_manager", None)
             if tm is not None:
                 sa = tm.server_args
